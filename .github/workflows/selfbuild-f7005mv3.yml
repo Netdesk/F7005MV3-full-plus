@@ -47,8 +47,11 @@ on:
         required: false
         default: ""
   push:
-    branches: [main-v2]
+    # 本仓库默认分支是 main；main-v2 是移植前那台的旧分支，两个都留着，避免换了仓库/分支后 push 不再触发
+    branches: [main, main-v2]
     paths-ignore:
+      # 只改 .github/** 下的工作流或脚本不会触发固件构建（避免白跑一小时）。
+      # 但这也意味着「只改工作流」的提交不会自动跑，改完要用 Actions 页的 Run workflow 手动触发。
       - "**.md"
       - ".github/**"
       - ".gitignore"
