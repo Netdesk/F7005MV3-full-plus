@@ -79,6 +79,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       upstream_sha: ${{ steps.resolve.outputs.upstream_sha }}
+      upstream_sha_full: ${{ steps.resolve.outputs.upstream_sha_full }}
       tag_date: ${{ steps.resolve.outputs.tag_date }}
 
     steps:
@@ -88,10 +89,14 @@ jobs:
           git clone --depth 1 --branch "$UPSTREAM_REF" "https://github.com/$UPSTREAM.git" upstream
           cd upstream
           SHA=$(git rev-parse --short HEAD)
+          # 完整 40 位 sha 单独输出：git fetch 不接受缩写 sha（会报 couldn't find remote ref），
+          # 各变体克隆时若上游已前进，必须用完整 sha 回切，否则直接 128 失败。
+          SHA_FULL=$(git rev-parse HEAD)
           # tag 日期取上游 commit 的 UTC 日期（不是构建完成时间），
           # 保证所有变体无论排队多久或跨 UTC 午夜都算出完全相同的 tag
           TAG_DATE=$(TZ=UTC date -u -d "@$(git log -1 --format=%ct)" +%Y%m%d)
           echo "upstream_sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha_full=$SHA_FULL" >> "$GITHUB_OUTPUT"
           echo "tag_date=$TAG_DATE" >> "$GITHUB_OUTPUT"
           echo "上游提交: $(git log -1 --format='%h %ad %s' --date=iso)"
           echo "预计 tag: zwrt-F7005MV3-${TAG_DATE}-${SHA}"
@@ -149,6 +154,7 @@ jobs:
     env:
       VARIANT: ${{ matrix.variant }}
       UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+      UPSTREAM_SHA_FULL: ${{ needs.prepare.outputs.upstream_sha_full }}
       TAG_DATE: ${{ needs.prepare.outputs.tag_date }}
 
     steps:
@@ -209,14 +215,50 @@ jobs:
       - name: Clone upstream ${{ env.UPSTREAM }} (locked to prepare sha)
         id: clone
         run: |
-          git clone --depth 1 --branch "$UPSTREAM_REF" "https://github.com/$UPSTREAM.git" ZWRT
+          # 三种失败模式都要覆盖：
+          #   1) prepare 与各变体之间上游又有新提交 → 必须回切到锁定 sha，且必须用完整 sha 回切
+          #      （git fetch 不接受缩写 sha，会 "couldn't find remote ref" 直接 128）；
+          #   2) 网络/限流造成的偶发 fetch 失败 → 重试并打印真实 git 报错；
+          #   3) 最终必须确认 HEAD 就是锁定的那个提交。
+          URL="https://github.com/$UPSTREAM.git"
+          git init -q ZWRT
           cd ZWRT
+          git remote add origin "$URL"
+
+          fetch_retry() {
+            # $1 = 要 fetch 的 ref/sha；重试 3 次，每次把 git 的真实输出打出来
+            local ref=$1 i
+            for i in 1 2 3; do
+              if git fetch --depth 1 --no-tags origin "$ref"; then
+                return 0
+              fi
+              echo "::warning::git fetch $ref 第 $i 次失败，10 秒后重试"
+              sleep 10
+            done
+            return 1
+          }
+
+          if ! fetch_retry "$UPSTREAM_REF"; then
+            echo "::error::无法从 $URL 拉取分支 $UPSTREAM_REF（网络或仓库不可达，已重试 3 次）"
+            exit 1
+          fi
+          git checkout -q -B build FETCH_HEAD
+          echo "分支 $UPSTREAM_REF 当前提交: $(git rev-parse --short HEAD)"
+
           if [ "$(git rev-parse --short HEAD)" != "$UPSTREAM_SHA" ]; then
-            echo "上游在 prepare 之后有新提交，切换到锁定的 $UPSTREAM_SHA"
-            git fetch --depth 1 origin "$UPSTREAM_SHA"
+            echo "上游在 prepare 之后有新提交，回切到锁定的 $UPSTREAM_SHA（$UPSTREAM_SHA_FULL）"
+            if ! fetch_retry "$UPSTREAM_SHA_FULL"; then
+              echo "::error::无法拉取锁定的上游提交 $UPSTREAM_SHA_FULL（远端可能被 force-push，已重试 3 次）"
+              echo "::error::请重跑本工作流（prepare 会重新锁定提交）"
+              exit 1
+            fi
             git checkout -q FETCH_HEAD
           fi
-          test "$(git rev-parse --short HEAD)" = "$UPSTREAM_SHA"
+
+          test "$(git rev-parse --short HEAD)" = "$UPSTREAM_SHA" || {
+            echo "::error::当前 HEAD $(git rev-parse --short HEAD) 与锁定的 $UPSTREAM_SHA 不一致"
+            exit 1
+          }
           git log -1 --format='%h %ad %s' --date=iso
 
       - name: Detect upstream version
@@ -564,26 +606,53 @@ jobs:
             return $FAIL
           }
 
+          # defconfig 必须显式判失败：它一旦失败（prereq 不过、元数据生成失败等），
+          # 后面的符号校验会把整张清单误判成「全都不存在」，报错信息完全误导。
+          # 脚本没有 set -e，所以这里靠 pipefail + if 捕获退出码。
+          defconfig() {
+            make defconfig 2>&1 | tee -a defconfig.log
+          }
+
+          : > defconfig.log
           write_config
-          make defconfig 2>&1 | tee defconfig.log
+          if ! defconfig; then
+            echo "::error::make defconfig 执行失败（不是包名问题），日志尾部如下"
+            tail -n 40 defconfig.log
+            exit 1
+          fi
           echo "--- defconfig WARNING"
           grep -i '^warning' defconfig.log || echo "(无)"
 
           # 包名存在性预检：符号不存在说明清单写错、或该包不在上游主树/四个 feed 里，
           # 这种情况不会编译失败，只会被 Kconfig 静默丢弃并让整轮构建白跑，所以要在这里直接停。
-          NO_PKG=""
-          for p in $PKGS; do
-            grep -Fxq "config PACKAGE_${p}" tmp/.config-package.in || NO_PKG="${NO_PKG} ${p}"
-          done
-          if [ -n "$NO_PKG" ]; then
-            echo "::error::以下包名在 Kconfig 里不存在（上游主树与四个 feed 都没有）:${NO_PKG}"
-            exit 1
+          # 注意 tmp/.config-package.in 有两种行形态，且行首都带 tab 缩进：
+          #   \tconfig PACKAGE_xxx        （普通包）
+          #   \tmenuconfig PACKAGE_xxx    （带构建变体的包，如 tar、xz-utils）
+          # 所以既不能整行精确匹配，也不能只认 config，否则会把包误判成「不存在」。
+          META=tmp/.config-package.in
+          if [ -s "$META" ]; then
+            NO_PKG=""
+            for p in $PKGS; do
+              grep -Eq "^[[:space:]]*(menu)?config[[:space:]]+PACKAGE_${p}\$" "$META" || NO_PKG="${NO_PKG} ${p}"
+            done
+            if [ -n "$NO_PKG" ]; then
+              echo "::error::以下包名在 Kconfig 里不存在（上游主树与四个 feed 都没有）:${NO_PKG}"
+              echo "::error::请核对包名拼写，或确认第三方包是否已成功导入 package/extra/"
+              exit 1
+            fi
+            echo "✓ 全部 $(set -- $PKGS; echo $#) 个包名在 Kconfig 里都存在"
+          else
+            echo "::warning::未找到 $META（元数据未生成），跳过包名存在性预检，改用 .config 校验兜底"
           fi
 
           if ! check; then
             echo "==> 第一轮有符号被 Kconfig 丢弃，重写 .config 后再跑一次 defconfig"
             write_config
-            make defconfig 2>&1 | tee -a defconfig.log
+            if ! defconfig; then
+              echo "::error::第二轮 make defconfig 执行失败，日志尾部如下"
+              tail -n 40 defconfig.log
+              exit 1
+            fi
             if ! check; then
               echo "::error::关键符号第二轮仍未生效，停止构建（见 defconfig.log）"
               exit 1
@@ -718,6 +787,15 @@ jobs:
       - name: Package firmware and write metadata
         working-directory: ZWRT
         run: |
+          # 缺脚本时 python3 只会返回 2（can't open file），报错信息毫无指向性；
+          # 这里先显式检查，缺文件时直接说明要补哪个脚本。
+          for s in package_artifacts.py make_notes.py publish_release.sh prune_releases.sh prune_caches.py; do
+            test -f "../.github/scripts/$s" || {
+              echo "::error::仓库缺少 .github/scripts/$s（工作流依赖该脚本，请随工作流一起提交）"
+              exit 1
+            }
+          done
+          ls -lh ../out
           python3 ../.github/scripts/package_artifacts.py --out ../out --device "$DEVICE" --variant "$VARIANT"
 
       - name: Upload firmware artifact
